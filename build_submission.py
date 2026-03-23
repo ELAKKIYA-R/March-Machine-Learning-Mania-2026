@@ -1,13 +1,16 @@
 """
-March Machine Learning Mania 2026 — Full Pipeline (vectorized + GPU)
-=====================================================================
+March Machine Learning Mania 2026 — Full Pipeline (vectorized, CPU)
+====================================================================
 Separate Men's / Women's LightGBM models with rich feature engineering.
-Produces submission.csv matching SampleSubmissionStage2.csv row order.
+LightGBM uses CPU only (`n_jobs=-1`); dataset size does not need a GPU.
+
+Team profiles for inference use Season == PREDICTION_SEASON, built from
+M/W RegularSeason* results (Kaggle data through ~Feb 4 of the current year).
+If those CSVs lack that season, predictions fall back to 0.5 for missing teams.
 """
 
 import warnings
 warnings.filterwarnings("ignore")
-import sys
 import os
 os.environ["PYTHONUNBUFFERED"] = "1"
 
@@ -25,6 +28,8 @@ def print(*a, **kw):
 t0 = time.time()
 DATA = Path("/home/elakkiya.r/mml/data")
 CLIP_LO, CLIP_HI = 0.05, 0.95
+# Must match submission IDs (e.g. 2026_1101_1102) and regular-season files.
+PREDICTION_SEASON = 2026
 
 def elapsed():
     return f"[{time.time()-t0:.1f}s]"
@@ -48,6 +53,27 @@ w_tourney     = load("WNCAATourneyCompactResults.csv")
 massey        = load("MMasseyOrdinals.csv")
 sample_sub    = load("SampleSubmissionStage2.csv")
 print(f"{elapsed()} Loaded. Submission rows: {len(sample_sub)}")
+
+# Inference profiles require current-season regular-season games in the release.
+assert (m_reg_detail["Season"] == PREDICTION_SEASON).any(), (
+    f"MRegularSeasonDetailedResults.csv must contain Season {PREDICTION_SEASON} "
+    "(competition data through ~Feb 4)."
+)
+assert (w_reg_detail["Season"] == PREDICTION_SEASON).any(), (
+    f"WRegularSeasonDetailedResults.csv must contain Season {PREDICTION_SEASON}."
+)
+assert (m_reg_compact["Season"] == PREDICTION_SEASON).any(), (
+    f"MRegularSeasonCompactResults.csv must contain Season {PREDICTION_SEASON}."
+)
+assert (w_reg_compact["Season"] == PREDICTION_SEASON).any(), (
+    f"WRegularSeasonCompactResults.csv must contain Season {PREDICTION_SEASON}."
+)
+m_games_2026 = int((m_reg_detail["Season"] == PREDICTION_SEASON).sum())
+w_games_2026 = int((w_reg_detail["Season"] == PREDICTION_SEASON).sum())
+print(
+    f"{elapsed()} {PREDICTION_SEASON} regular-season games in detailed results: "
+    f"men {m_games_2026}, women {w_games_2026}"
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 2. SEED PARSING
@@ -191,6 +217,16 @@ w_profile = w_profile.merge(seeds, on=["Season","TeamID"], how="left")
 m_profile["SeedNum"] = m_profile["SeedNum"].fillna(20)
 w_profile["SeedNum"] = w_profile["SeedNum"].fillna(20)
 
+n_m_2026 = int((m_profile["Season"] == PREDICTION_SEASON).sum())
+n_w_2026 = int((w_profile["Season"] == PREDICTION_SEASON).sum())
+assert n_m_2026 > 0 and n_w_2026 > 0, (
+    f"Team profiles must include Season {PREDICTION_SEASON}; got men={n_m_2026}, women={n_w_2026}."
+)
+print(
+    f"{elapsed()} Season {PREDICTION_SEASON} team profiles: men {n_m_2026} teams, "
+    f"women {n_w_2026} teams (for inference)."
+)
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 6. DEFINE FEATURE SETS
 # ─────────────────────────────────────────────────────────────────────────────
@@ -298,6 +334,7 @@ def train_lgb(train_df, feature_cols, label):
         "reg_lambda": 1.0,
         "verbosity": -1,
         "seed": 42,
+        # CPU is sufficient for this data size; avoids GPU/OpenCL compile overhead.
         "n_jobs": -1,
     }
 
@@ -333,7 +370,7 @@ w_model, w_diff_cols = train_lgb(w_train, WOMEN_FEATS, "WOMEN")
 # 9. GENERATE 2026 PREDICTIONS — VECTORIZED
 # ─────────────────────────────────────────────────────────────────────────────
 
-print(f"\n{elapsed()} Generating 2026 predictions …")
+print(f"\n{elapsed()} Generating Season {PREDICTION_SEASON} predictions …")
 
 sub = sample_sub.copy()
 parts = sub["ID"].str.split("_", expand=True).astype(int)
@@ -342,8 +379,12 @@ sub["T1"] = parts[1]
 sub["T2"] = parts[2]
 sub["IsMen"] = sub["T1"].between(1000, 1999)
 
-def predict_vectorized(sub_block, model, profile, feature_cols, diff_cols):
-    prof = profile[profile["Season"] == 2026].set_index("TeamID")[feature_cols]
+def predict_vectorized(sub_block, model, profile, feature_cols, diff_cols, season):
+    """
+    Uses one row per TeamID for `season` from `profile` (built from regular-season
+    compact + detailed results). Rows missing after merge get NaN diffs → pred 0.5.
+    """
+    prof = profile[profile["Season"] == season].set_index("TeamID")[feature_cols]
 
     t1_feats = sub_block[["T1"]].merge(
         prof, left_on="T1", right_index=True, how="left"
@@ -368,9 +409,9 @@ men_mask = sub["IsMen"]
 women_mask = ~sub["IsMen"]
 
 sub.loc[men_mask, "Pred"] = predict_vectorized(
-    sub.loc[men_mask], m_model, m_profile, MEN_FEATS, m_diff_cols)
+    sub.loc[men_mask], m_model, m_profile, MEN_FEATS, m_diff_cols, PREDICTION_SEASON)
 sub.loc[women_mask, "Pred"] = predict_vectorized(
-    sub.loc[women_mask], w_model, w_profile, WOMEN_FEATS, w_diff_cols)
+    sub.loc[women_mask], w_model, w_profile, WOMEN_FEATS, w_diff_cols, PREDICTION_SEASON)
 
 sub["Pred"] = sub["Pred"].clip(CLIP_LO, CLIP_HI)
 
